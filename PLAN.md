@@ -85,7 +85,18 @@
 - [x] **Batched Idle Prefill** → Rejected (`11/12` FP16 tie flip + `67.68 ms` Pressure gap regression).
 - [x] **DFlash-1 + D-PACE, DSpark (2-step), and Hybrid N-gram + DFlash** → Benchmarked (`12/12` exact, but outperformed by Sarathi + $O(1)$ N-gram).
 
-### Remaining (Optional — Side Experiment: DFlash-2 + DDTree)
+### CUDA Exactness Stress Test & Mac Findings (1 Dec)
+- **Mac DFlash-2 ([DFLASH2_REPORT.md](DFLASH2_REPORT.md)):** 5-layer DFlash-2 reached `τ = 2.90` (63.4% pos-1 acc), but even a perfect drafter does not improve Burst TTFT or Pressure gap over Sarathi + N-gram.
+- **RTX 4060 CUDA `stress_exact.py` (20 traces, 304 requests, `torch 2.12.0+cu126`):**
+  - `one_at_a_time` (`batch=1`, 128 chunks): **304/304 (20/20 traces)**
+  - `ablation`: 301/304 (18/20 traces; 3/3 near ties `<= 0.016`)
+  - `optimized` (before fix): 296/304 (13/20 traces; 8/8 near ties `<= 0.016`)
+  - `solo_idle512` (`batch=1`, 512 chunks): 296/304 (13/20 traces; 8/8 near ties `<= 0.016`)
+- **Applied Fixes to [submission.py](submission.py) & Post-Fix CUDA Verification:**
+  1. Fixed `_index_ngrams` window (`lo = max(0, start_idx - n - k + 1)`).
+  2. Set `idle_chunk_size = 128` (matching oracle) + added `tie_margin = 0.05` `batch=1` re-verification on near-tie logits.
+  3. **Post-fix CUDA `stress_exact.py` (20 traces, 304 requests):** `optimized` improved **`13/20 → 15/20`** traces (`298/304` requests, all 6 remaining `<= 0.016`); `ablation` **`18/20`** (`300/304`, all 4 remaining `<= 0.016`).
+  4. **Post-fix `practice_driver.py` (RTX 4060):** Burst **`971.40 ms`** p95 TTFT (**6.00×**) / `1,275.62 ms` Makespan (**6.62×**); Pressure **`70.33 ms`** p95 Worst Gap (**3.89×**) / `1,835.82 ms` p95 TTFT (**4.71×**); **12/12 + 12/12** exact, plus all `test_suite.py` canary & edge cases passing.
 1. **DFlash-2 Architecture (`2–3` layers, `B=8`):**
    - **Why `2–3` layers (not `5`):** On a 28-layer `1.5B` target, `2–3` layers keeps draft latency at `~5.6–7.4 ms/call` (vs. `~11–13 ms` for `5` layers), protecting Pressure's worst inter-token gap.
    - **Target layer spacing:** `4–5` **evenly spaced** layers across `0..27` (e.g., `[1, 9, 18, 27]` or `[6, 13, 20, 27]`).

@@ -198,8 +198,9 @@ class EngineConfig:
     use_srpt: bool = True
     use_packed: bool = True
     decode_chunk_size: int = 128
-    idle_chunk_size: int = 512
+    idle_chunk_size: int = 128
     prefix_block: int = 64
+    tie_margin: float = 0.05
 
 
 class TwoClocksEngine:
@@ -235,6 +236,7 @@ class TwoClocksEngine:
         self.decode_chunk_size = config.decode_chunk_size
         self.idle_chunk_size = config.idle_chunk_size
         self.prefix_block = config.prefix_block
+        self.tie_margin = config.tie_margin
 
         cfg = self.target.config
         self.num_layers = int(cfg.num_hidden_layers)
@@ -280,7 +282,7 @@ class TwoClocksEngine:
         L = len(seq)
         k = self.draft_k
         for n in (2, 3, 4):
-            lo = max(0, start_idx - n)
+            lo = max(0, start_idx - n - k + 1)
             for i in range(lo, L - n):
                 self.ngram_pool[tuple(seq[i : i + n])] = seq[i + n : min(i + n + k, L)]
 
@@ -369,29 +371,73 @@ class TwoClocksEngine:
         ]
         return cands, drafts, step_k
 
-    def _commit_decoder(self, r: _ActiveReq, d: list[int], c: list[int], p: list[int], step_k: int, emit) -> bool:
+    def _reverify_token_solo(self, slot: int, pos: int, tok_id: int) -> int:
+        """Re-run a single token at batch=1 to resolve FP16 near-ties identically to the oracle."""
+        input_ids = torch.tensor([[tok_id]], dtype=torch.long, device=self.device)
+        position_ids = torch.tensor([[pos]], dtype=torch.long, device=self.device)
+        cache_position = torch.tensor([pos], dtype=torch.long, device=self.device)
+        cache = _SinglePrefillCache(self.k_pool, self.v_pool, slot, pos, pos + 1)
+        out = self.target(
+            input_ids=input_ids,
+            position_ids=position_ids,
+            cache_position=cache_position,
+            past_key_values=cache,
+            use_cache=True,
+        )
+        return int(out.logits[0, -1].argmax(dim=-1).item())
+
+    def _commit_decoder(
+        self,
+        r: _ActiveReq,
+        d: list[int],
+        c: list[int],
+        p_vals: list[list[float]],
+        p_idx: list[list[int]],
+        step_k: int,
+        emit,
+    ) -> bool:
         rem = min(8, r.output_tokens - r.emitted)
-        committed = [p[0]]
-        if step_k > 0 and c:
-            usable = min(len(c), step_k, max(0, rem - 1))
-            self.stats.spec_proposed += usable
-            accepted_here = 0
-            for j in range(usable):
-                if len(committed) >= rem:
-                    break
-                if p[j] == d[j]:
-                    self.stats.spec_accepted += 1
-                    accepted_here += 1
-                    committed.append(p[j + 1])
-                else:
-                    break
-            if accepted_here > 0:
-                r.ngram_misses = 0
-            else:
-                r.ngram_misses += 1
-                if r.ngram_misses >= 3:
-                    r.ngram_cooldown = 3
+        base_pos = len(r.prompt_ids) + r.emitted - 1
+        tok0 = p_idx[0][0]
+        if self.tie_margin > 0 and (p_vals[0][0] - p_vals[0][1]) <= self.tie_margin:
+            tok0 = self._reverify_token_solo(r.slot, base_pos, r.last_token)
+            committed = [tok0]
+            # Stop speculative chain after a solo re-verify so subsequent tokens use exact KV
+        else:
+            committed = [tok0]
+            if step_k > 0 and c:
+                usable = min(len(c), step_k, max(0, rem - 1))
+                self.stats.spec_proposed += usable
+                accepted_here = 0
+                for j in range(usable):
+                    if len(committed) >= rem:
+                        break
+                    pj_tok = p_idx[j][0] if j > 0 else tok0
+                    if j > 0 and self.tie_margin > 0 and (p_vals[j][0] - p_vals[j][1]) <= self.tie_margin:
+                        pj_tok = self._reverify_token_solo(r.slot, base_pos + j, d[j - 1])
+                        if pj_tok != d[j - 1]:
+                            # Draft mismatch at j-1; already committed up to j
+                            break
+                    if pj_tok == d[j]:
+                        next_tok = p_idx[j + 1][0]
+                        if self.tie_margin > 0 and (p_vals[j + 1][0] - p_vals[j + 1][1]) <= self.tie_margin:
+                            next_tok = self._reverify_token_solo(r.slot, base_pos + j + 1, d[j])
+                            self.stats.spec_accepted += 1
+                            accepted_here += 1
+                            committed.append(next_tok)
+                            break
+                        self.stats.spec_accepted += 1
+                        accepted_here += 1
+                        committed.append(next_tok)
+                    else:
+                        break
+                if accepted_here > 0:
                     r.ngram_misses = 0
+                else:
+                    r.ngram_misses += 1
+                    if r.ngram_misses >= 3:
+                        r.ngram_cooldown = 3
+                        r.ngram_misses = 0
         hist = self.histories[r.request_id]
         old_len = len(hist)
         for tok in committed:
@@ -450,13 +496,17 @@ class TwoClocksEngine:
                 use_cache=True,
             )
 
-        preds = out.logits.argmax(dim=-1).tolist()
+        top2_vals, top2_idx = out.logits.topk(2, dim=-1)
+        p_vals_all = top2_vals.tolist()
+        p_idx_all = top2_idx.tolist()
         self.stats.decode_calls += 1
         self.stats.decode_tokens += b
         self.stats.decode_ms += (time.perf_counter() - t0) * 1000.0
 
         finished_slots = [
-            r.slot for r, d, c, p in zip(decoders, drafts, cands, preds) if self._commit_decoder(r, d, c, p, step_k, emit)
+            r.slot
+            for r, d, c, pv, pi in zip(decoders, drafts, cands, p_vals_all, p_idx_all)
+            if self._commit_decoder(r, d, c, pv, pi, step_k, emit)
         ]
         if finished_slots:
             done_set = set(finished_slots)
@@ -576,7 +626,9 @@ class TwoClocksEngine:
                 past_key_values=cache,
                 use_cache=True,
             )
-            all_preds = out.logits[0].argmax(dim=-1).tolist()
+            top2_vals, top2_idx = out.logits[0].topk(2, dim=-1)
+            all_vals = top2_vals.tolist()
+            all_idx = top2_idx.tolist()
             self.stats.decode_calls += 1
             self.stats.decode_tokens += len(decoders)
             self.stats.prefill_calls += 1
@@ -586,15 +638,18 @@ class TwoClocksEngine:
             finished_slots: list[int] = []
             q_off = 0
             for r, d, c in zip(decoders, drafts, cands):
-                p = all_preds[q_off : q_off + q_dec]
+                pv = all_vals[q_off : q_off + q_dec]
+                pi = all_idx[q_off : q_off + q_dec]
                 q_off += q_dec
-                if self._commit_decoder(r, d, c, p, step_k, emit):
+                if self._commit_decoder(r, d, c, pv, pi, step_k, emit):
                     finished_slots.append(r.slot)
 
             preq.prefill_pos = p_end
             if p_end >= len(preq.prompt_ids):
                 self._maybe_store_prefix(preq)
-                next_tok = all_preds[-1]
+                next_tok = all_idx[-1][0]
+                if self.tie_margin > 0 and (all_vals[-1][0] - all_vals[-1][1]) <= self.tie_margin:
+                    next_tok = self._reverify_token_solo(preq.slot, p_end - 1, preq.prompt_ids[-1])
                 preq.in_decode = True
                 preq.last_token = next_tok
                 preq.emitted += 1
