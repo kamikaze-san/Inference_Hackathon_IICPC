@@ -2,6 +2,18 @@
 
 Start with the [participant problem statement](problem-statement.pdf) and the [scoring rules](evaluation.pdf). The [public workload](public-workloads.json) defines the prompts and arrivals. The [Colab notebook](colab.ipynb) prepares tokenized inputs and checks the T4 setup. Start your adapter from [submission.py](submission.py) and check the worked [synthetic token example](adapter-canary.json).
 
+## Reproduce `results/practice.json`
+
+In a Google Colab runtime with one **T4 GPU**, run this from the repository root (add `!` in front inside a notebook cell):
+
+```bash
+python benchmark/setup_t4.py && python benchmark/prepare_inputs.py --out public-inputs.json && python practice_driver.py --inputs public-inputs.json --trials 3 --out results/practice.json
+```
+
+It installs the pinned versions, tokenizes the public workloads, and runs the baseline, ablation and optimized variants three times each on Burst and Streaming Pressure. The first run downloads the pinned model. The driver overwrites `results/practice.json`. If any ablation or optimized output differs from the baseline, it stops with an error and writes no new file.
+
+Entry points: [submission.py](submission.py) (engine and judge adapter), [practice_driver.py](practice_driver.py) (replay and timing), [baseline.py](baseline.py) (target-only baseline), [test_suite.py](test_suite.py) (canary and edge cases).
+
 ## Prepare the public inputs
 
 Tokenization needs only a CPU. Run these commands from the extracted kit, or use the notebook.
