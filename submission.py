@@ -200,7 +200,7 @@ class EngineConfig:
     decode_chunk_size: int = 128
     idle_chunk_size: int = 128
     prefix_block: int = 64
-    tie_margin: float = 0.05
+    tie_margin: float = 0.05  # 0 switches the near-tie re-check off
 
 
 class TwoClocksEngine:
@@ -386,6 +386,18 @@ class TwoClocksEngine:
         )
         return int(out.logits[0, -1].argmax(dim=-1).item())
 
+    def _picks(self, logits: torch.Tensor) -> tuple[list, list]:
+        """(values, ids) per position, with ids[...][0] the greedy pick.
+
+        With the re-check off this is plain argmax, which gives a tie to the lowest token ID (topk does
+        not promise that), and the values are placeholders that are never read.
+        """
+        if self.tie_margin <= 0:
+            ids = logits.argmax(dim=-1, keepdim=True).tolist()
+            return ids, ids
+        top = logits.topk(2, dim=-1)
+        return top.values.tolist(), top.indices.tolist()
+
     def _commit_decoder(
         self,
         r: _ActiveReq,
@@ -496,9 +508,7 @@ class TwoClocksEngine:
                 use_cache=True,
             )
 
-        top2_vals, top2_idx = out.logits.topk(2, dim=-1)
-        p_vals_all = top2_vals.tolist()
-        p_idx_all = top2_idx.tolist()
+        p_vals_all, p_idx_all = self._picks(out.logits)
         self.stats.decode_calls += 1
         self.stats.decode_tokens += b
         self.stats.decode_ms += (time.perf_counter() - t0) * 1000.0
@@ -626,9 +636,7 @@ class TwoClocksEngine:
                 past_key_values=cache,
                 use_cache=True,
             )
-            top2_vals, top2_idx = out.logits[0].topk(2, dim=-1)
-            all_vals = top2_vals.tolist()
-            all_idx = top2_idx.tolist()
+            all_vals, all_idx = self._picks(out.logits[0])
             self.stats.decode_calls += 1
             self.stats.decode_tokens += len(decoders)
             self.stats.prefill_calls += 1

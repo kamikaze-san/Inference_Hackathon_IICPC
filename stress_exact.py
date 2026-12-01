@@ -28,17 +28,19 @@ EDGE_PROMPTS = [1, 2, 63, 64, 65, 127, 128, 129, 255, 256, 257, 511, 512, 513, 7
 EDGE_OUTPUTS = [1, 2, 8, 9, 63, 64]
 NEAR_TIE = 0.125  # logit margin treated as a near tie
 
-_PLAIN = {"use_packed": False, "draft_k": 0, "idle_chunk_size": 128, "use_prefix_cache": False}
+_PLAIN = {"use_packed": False, "draft_k": 0, "idle_chunk_size": 128, "use_prefix_cache": False, "tie_margin": 0.0}
 # name -> (EngineConfig overrides, max_active)
 CONFIGS: dict[str, tuple[dict, int]] = {
     "optimized": ({}, 8),
     "no_spec": ({"draft_k": 0}, 8),
-    "idle128": ({"idle_chunk_size": 128}, 8),
+    "idle512": ({"idle_chunk_size": 512}, 8),
+    "no_recheck": ({"tie_margin": 0.0}, 8),
+    "ablation_no_recheck": ({"use_packed": False, "tie_margin": 0.0}, 8),
     "no_prefix": ({"use_prefix_cache": False}, 8),
     "ablation": ({"use_packed": False}, 8),
     "batched_only": (_PLAIN, 8),
     "one_at_a_time": (_PLAIN, 1),
-    "one_at_a_time_all_on": ({}, 1),  # drafting, prefix cache and 512 idle chunks, but never two requests
+    "one_at_a_time_all_on": ({}, 1),  # engine defaults (drafting, prefix cache), but never two requests
     "solo_drafting": ({**_PLAIN, "draft_k": 7}, 1),
     "solo_idle512": ({**_PLAIN, "idle_chunk_size": 512}, 1),
 }
