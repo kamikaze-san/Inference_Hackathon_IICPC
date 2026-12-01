@@ -5,3 +5,5 @@ public-inputs.json
 .DS_Store
 .ipynb_checkpoints/
 .pytest_cache/
+data_dflash2/
+runs/
