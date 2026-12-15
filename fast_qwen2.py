@@ -512,6 +512,8 @@ class FastSarathiEngine:
         from submission import EngineStats, _ActiveReq
 
         self._ActiveReq = _ActiveReq
+        self.target = context.target
+        self.tie_margin = 0.05
         self.runner = runner
         self.device = runner.device
         self.max_active = context.max_active
@@ -600,6 +602,19 @@ class FastSarathiEngine:
             v_list = [self.runner.v_pool[l][req.slot, :, :aligned, :].clone() for l in range(self.runner.num_layers)]
             self.prefix_cache[key] = (k_list, v_list)
 
+    def _solo_oracle_token(self, seq_ids: list[int]) -> int:
+        inp = torch.tensor([seq_ids], dtype=torch.long, device=self.device)
+        out = self.target(input_ids=inp, use_cache=False, logits_to_keep=1)
+        return int(out.logits[0, -1].argmax(dim=-1).item())
+
+    def _resolve_ties(self, hist: list[int], committed: list[int], margins: list[float]) -> list[int]:
+        for j, tok in enumerate(committed):
+            if margins[j] < self.tie_margin:
+                exact_tok = self._solo_oracle_token(hist + committed[:j])
+                if exact_tok != tok:
+                    return committed[:j] + [exact_tok]
+        return committed
+
     @torch.inference_mode()
     def step(self, arrivals, emit) -> None:
         t_step0 = time.perf_counter()
@@ -664,7 +679,9 @@ class FastSarathiEngine:
             logits = self.runner.forward_packed_split(
                 input_ids, pos_ids, dec_slot_col, dec_pos_idx, dec_mask, dec_max_kv, preq.slot, p_start, p_end, dec_contig=dec_contig
             )
-            all_preds = logits[0].argmax(dim=-1).tolist()
+            top2_v, top2_i = logits[0].topk(2, dim=-1)
+            all_preds = top2_i[:, 0].tolist()
+            all_margins = (top2_v[:, 0] - top2_v[:, 1]).tolist()
 
             self.stats.decode_calls += 1
             self.stats.decode_tokens += len(decoders)
@@ -676,6 +693,7 @@ class FastSarathiEngine:
             q_off = 0
             for r, d, c in zip(decoders, drafts, cands):
                 p = all_preds[q_off : q_off + q_dec]
+                m = all_margins[q_off : q_off + q_dec]
                 q_off += q_dec
                 rem = min(8, r.output_tokens - r.emitted)
                 committed = [p[0]]
@@ -689,6 +707,7 @@ class FastSarathiEngine:
                         else:
                             break
                 hist = self.histories[r.request_id]
+                committed = self._resolve_ties(hist, committed, m)
                 old = len(hist)
                 for tok in committed:
                     hist.append(tok)
@@ -756,14 +775,16 @@ class FastSarathiEngine:
                 mask.masked_fill_(valid.unsqueeze(1), 0.0)
 
             logits = self.runner.forward_decode(input_ids, pos_ids, slot_col, pos_idx, mask, max_kv_len, is_contig=is_contig)
-            preds = logits.argmax(dim=-1).tolist()
+            top2_v, top2_i = logits.topk(2, dim=-1)
+            preds = top2_i[:, :, 0].tolist()
+            margins = (top2_v[:, :, 0] - top2_v[:, :, 1]).tolist()
 
             self.stats.decode_calls += 1
             self.stats.decode_tokens += b
             self.stats.decode_ms += (time.perf_counter() - t0) * 1000.0
 
             finished_slots = []
-            for r, d, c, p in zip(decoders, drafts, cands, preds):
+            for r, d, c, p, m in zip(decoders, drafts, cands, preds, margins):
                 rem = min(8, r.output_tokens - r.emitted)
                 committed = [p[0]]
                 if step_k > 0 and c:
@@ -776,6 +797,7 @@ class FastSarathiEngine:
                         else:
                             break
                 hist = self.histories[r.request_id]
+                committed = self._resolve_ties(hist, committed, m)
                 old = len(hist)
                 for tok in committed:
                     hist.append(tok)
