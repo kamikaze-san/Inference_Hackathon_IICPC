@@ -513,7 +513,7 @@ class FastSarathiEngine:
 
         self._ActiveReq = _ActiveReq
         self.target = context.target
-        self.tie_margin = 0.05
+        self.tie_margin = 0.03
         self.runner = runner
         self.device = runner.device
         self.max_active = context.max_active
@@ -723,10 +723,12 @@ class FastSarathiEngine:
             if p_end >= len(preq.prompt_ids):
                 self._maybe_store_prefix(preq)
                 next_tok = all_preds[-1]
+                hist = self.histories[preq.request_id]
+                if all_margins[-1] < self.tie_margin:
+                    next_tok = self._solo_oracle_token(hist)
                 preq.in_decode = True
                 preq.last_token = next_tok
                 preq.emitted += 1
-                hist = self.histories[preq.request_id]
                 old = len(hist)
                 hist.append(next_tok)
                 self._index_ngrams(hist, old)
@@ -824,7 +826,13 @@ class FastSarathiEngine:
             logits = self.runner.forward_single_prefill(req.slot, start, end, req.prompt_ids[start:end])
             req.prefill_pos = end
             is_final = end >= len(req.prompt_ids)
-            next_tok = int(logits[0, -1].argmax(dim=-1).item()) if is_final else -1
+            if is_final:
+                top2_v, top2_i = logits[0, -1].topk(2, dim=-1)
+                next_tok = int(top2_i[0].item())
+                if float(top2_v[0] - top2_v[1]) < self.tie_margin:
+                    next_tok = self._solo_oracle_token(self.histories[req.request_id])
+            else:
+                next_tok = -1
             self.stats.prefill_calls += 1
             self.stats.prefill_tokens += end - start
             self.stats.prefill_ms += (time.perf_counter() - t0) * 1000.0
