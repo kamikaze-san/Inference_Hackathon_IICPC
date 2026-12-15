@@ -693,12 +693,18 @@ class TwoClocksEngine:
         self.stats.step_total_ms += (time.perf_counter() - t_step0) * 1000.0
 
 
-def make_engine(context: Context, variant: Literal["optimized", "ablation", "two_clocks"]) -> Engine:
+def make_engine(
+    context: Context, variant: Literal["optimized", "ablation", "two_clocks", "fast_qwen2_compiled"]
+) -> Engine:
     """Use context.target, context.device, context.eos_id and context.max_active."""
     if variant == "optimized":
         from fast_qwen2 import FastSarathiEngine, get_or_create_runner
 
-        return FastSarathiEngine(context, get_or_create_runner(context, use_cudagraphs=False))
+        return FastSarathiEngine(context, get_or_create_runner(context, use_cudagraphs=False, compile_layers=False))
+    if variant == "fast_qwen2_compiled":
+        from fast_qwen2 import FastSarathiEngine, get_or_create_runner
+
+        return FastSarathiEngine(context, get_or_create_runner(context, use_cudagraphs=False, compile_layers=True))
     if variant == "two_clocks":
         return TwoClocksEngine(context, "optimized")
     return TwoClocksEngine(context, variant)

@@ -1,6 +1,7 @@
 """Fast pure-PyTorch Qwen2 runner (fused QKV/MLP, F.rms_norm, contiguous KV slice, Sarathi split-attention)."""
 from __future__ import annotations
 
+import importlib.util
 import time
 from typing import Any
 
@@ -16,7 +17,14 @@ def _rotate_half(x: torch.Tensor) -> torch.Tensor:
 class FastQwen2Runner:
     """Flat, zero-HF-overhead runner over Qwen2ForCausalLM's exact FP16 weights."""
 
-    def __init__(self, target: Any, max_active: int = 8, max_seq_len: int = 896, use_cudagraphs: bool = False) -> None:
+    def __init__(
+        self,
+        target: Any,
+        max_active: int = 8,
+        max_seq_len: int = 896,
+        use_cudagraphs: bool = False,
+        compile_layers: bool = False,
+    ) -> None:
         cfg = target.config
         self.device = next(target.parameters()).device
         self.dtype = next(target.parameters()).dtype
@@ -34,6 +42,7 @@ class FastQwen2Runner:
         self.max_seq_len = max_seq_len
         self.neg_inf = torch.finfo(self.dtype).min
         self.use_cudagraphs = use_cudagraphs
+        self.compile_layers = bool(compile_layers and importlib.util.find_spec("triton") is not None)
 
         self.embed_w = target.model.embed_tokens.weight.detach()
         self.norm_w = target.model.norm.weight.detach()
@@ -75,6 +84,11 @@ class FastQwen2Runner:
 
         self.kv_buckets = tuple(b for b in (256, 512, max_seq_len) if b <= max_seq_len)
         self.graphs: dict[tuple[int, int, int], dict] = {}
+        self._decode_layer_fn = (
+            torch.compile(self._decode_layer, mode="default", dynamic=True)
+            if self.compile_layers
+            else self._decode_layer
+        )
         if use_cudagraphs:
             self._capture_decode_graphs()
 
@@ -92,6 +106,56 @@ class FastQwen2Runner:
             return F.scaled_dot_product_attention(q, k, v, attn_mask=attn_mask, is_causal=is_causal)
         return F.scaled_dot_product_attention(q, k, v, attn_mask=attn_mask, is_causal=is_causal, enable_gqa=True)
 
+    def _decode_layer(
+        self,
+        x: torch.Tensor,
+        cos: torch.Tensor,
+        sin: torch.Tensor,
+        in_norm: torch.Tensor,
+        qkv_w: torch.Tensor,
+        qkv_b: torch.Tensor,
+        o_w: torch.Tensor,
+        post_norm: torch.Tensor,
+        gate_up_w: torch.Tensor,
+        down_w: torch.Tensor,
+        k_pool_l: torch.Tensor,
+        v_pool_l: torch.Tensor,
+        slot_col: torch.Tensor,
+        slots_flat: torch.Tensor,
+        pos_idx: torch.Tensor,
+        attn_mask: torch.Tensor | None,
+        max_kv_len: int,
+        is_contig: bool,
+    ) -> torch.Tensor:
+        b, q_len, _ = x.shape
+        h = F.rms_norm(x, (self.hidden_size,), in_norm, self.rms_eps)
+        qkv = F.linear(h, qkv_w, qkv_b)
+        q, k, v = qkv.split([self.q_dim, self.kv_dim, self.kv_dim], dim=-1)
+        q = q.view(b, q_len, self.num_heads, self.head_dim).transpose(1, 2)
+        k = k.view(b, q_len, self.num_kv_heads, self.head_dim).transpose(1, 2)
+        v = v.view(b, q_len, self.num_kv_heads, self.head_dim).transpose(1, 2)
+
+        q = (q * cos) + (_rotate_half(q) * sin)
+        k = (k * cos) + (_rotate_half(k) * sin)
+
+        k_pool_l[slot_col, :, pos_idx, :] = k.permute(0, 2, 1, 3)
+        v_pool_l[slot_col, :, pos_idx, :] = v.permute(0, 2, 1, 3)
+
+        if is_contig:
+            k_all = k_pool_l[:b, :, :max_kv_len, :]
+            v_all = v_pool_l[:b, :, :max_kv_len, :]
+        else:
+            k_all = k_pool_l[slots_flat, :, :max_kv_len, :]
+            v_all = v_pool_l[slots_flat, :, :max_kv_len, :]
+
+        att = self._sdpa(q, k_all, v_all, attn_mask=attn_mask)
+        att = att.transpose(1, 2).contiguous().view(b, q_len, self.hidden_size)
+        x = x + F.linear(att, o_w)
+
+        h2 = F.rms_norm(x, (self.hidden_size,), post_norm, self.rms_eps)
+        g, u = F.linear(h2, gate_up_w).chunk(2, dim=-1)
+        return x + F.linear(F.silu(g) * u, down_w)
+
     def _forward_decode_core(
         self,
         input_ids: torch.Tensor,
@@ -102,40 +166,32 @@ class FastQwen2Runner:
         max_kv_len: int,
         is_contig: bool = False,
     ) -> torch.Tensor:
-        b, q_len = input_ids.shape
         x = F.embedding(input_ids, self.embed_w)
         cos = self.cos_table[pos_ids].unsqueeze(1)
         sin = self.sin_table[pos_ids].unsqueeze(1)
         slots_flat = slot_col.squeeze(1)
 
         for l_idx, l in enumerate(self.layers):
-            h = F.rms_norm(x, (self.hidden_size,), l["in_norm"], self.rms_eps)
-            qkv = F.linear(h, l["qkv_w"], l["qkv_b"])
-            q, k, v = qkv.split([self.q_dim, self.kv_dim, self.kv_dim], dim=-1)
-            q = q.view(b, q_len, self.num_heads, self.head_dim).transpose(1, 2)
-            k = k.view(b, q_len, self.num_kv_heads, self.head_dim).transpose(1, 2)
-            v = v.view(b, q_len, self.num_kv_heads, self.head_dim).transpose(1, 2)
-
-            q = (q * cos) + (_rotate_half(q) * sin)
-            k = (k * cos) + (_rotate_half(k) * sin)
-
-            self.k_pool[l_idx][slot_col, :, pos_idx, :] = k.permute(0, 2, 1, 3)
-            self.v_pool[l_idx][slot_col, :, pos_idx, :] = v.permute(0, 2, 1, 3)
-
-            if is_contig:
-                k_all = self.k_pool[l_idx][:b, :, :max_kv_len, :]
-                v_all = self.v_pool[l_idx][:b, :, :max_kv_len, :]
-            else:
-                k_all = self.k_pool[l_idx][slots_flat, :, :max_kv_len, :]
-                v_all = self.v_pool[l_idx][slots_flat, :, :max_kv_len, :]
-
-            att = self._sdpa(q, k_all, v_all, attn_mask=attn_mask)
-            att = att.transpose(1, 2).contiguous().view(b, q_len, self.hidden_size)
-            x = x + F.linear(att, l["o_w"])
-
-            h2 = F.rms_norm(x, (self.hidden_size,), l["post_norm"], self.rms_eps)
-            g, u = F.linear(h2, l["gate_up_w"]).chunk(2, dim=-1)
-            x = x + F.linear(F.silu(g) * u, l["down_w"])
+            x = self._decode_layer_fn(
+                x,
+                cos,
+                sin,
+                l["in_norm"],
+                l["qkv_w"],
+                l["qkv_b"],
+                l["o_w"],
+                l["post_norm"],
+                l["gate_up_w"],
+                l["down_w"],
+                self.k_pool[l_idx],
+                self.v_pool[l_idx],
+                slot_col,
+                slots_flat,
+                pos_idx,
+                attn_mask,
+                max_kv_len,
+                is_contig,
+            )
 
         x = F.rms_norm(x, (self.hidden_size,), self.norm_w, self.rms_eps)
         return F.linear(x, self.lm_head_w)
@@ -327,14 +383,28 @@ class FastQwen2Runner:
         return F.linear(x_keep, self.lm_head_w)
 
 
-def get_or_create_runner(context: Any, use_cudagraphs: bool = False) -> FastQwen2Runner:
-    runner = getattr(context, "_fast_qwen2_runner", None)
-    if runner is None:
-        runner = FastQwen2Runner(context.target, max_active=context.max_active, use_cudagraphs=use_cudagraphs)
+def get_or_create_runner(
+    context: Any,
+    use_cudagraphs: bool = False,
+    compile_layers: bool = False,
+) -> FastQwen2Runner:
+    key = (bool(use_cudagraphs), bool(compile_layers))
+    cache = getattr(context, "_fast_qwen2_runners", None)
+    if cache is None:
+        cache = {}
         try:
-            setattr(context, "_fast_qwen2_runner", runner)
+            setattr(context, "_fast_qwen2_runners", cache)
         except Exception:
             pass
+    runner = cache.get(key)
+    if runner is None:
+        runner = FastQwen2Runner(
+            context.target,
+            max_active=context.max_active,
+            use_cudagraphs=use_cudagraphs,
+            compile_layers=compile_layers,
+        )
+        cache[key] = runner
     return runner
 
 
