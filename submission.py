@@ -693,25 +693,26 @@ class TwoClocksEngine:
         self.stats.step_total_ms += (time.perf_counter() - t_step0) * 1000.0
 
 
+def _is_real_qwen2(target) -> bool:
+    cfg = getattr(target, "config", None)
+    return hasattr(target, "model") and hasattr(target.model, "layers") and hasattr(cfg, "rms_norm_eps")
+
+
 def make_engine(
     context: Context,
     variant: Literal["optimized", "ablation", "two_clocks", "fast_qwen2_compiled", "fast_qwen2_triton"],
 ) -> Engine:
     """Use context.target, context.device, context.eos_id and context.max_active."""
-    if variant == "optimized":
+    if variant in ("optimized", "fast_qwen2_compiled", "fast_qwen2_triton") and _is_real_qwen2(context.target):
         from fast_qwen2 import FastSarathiEngine, get_or_create_runner
 
-        return FastSarathiEngine(context, get_or_create_runner(context, use_cudagraphs=False, compile_layers=False))
-    if variant == "fast_qwen2_compiled":
-        from fast_qwen2 import FastSarathiEngine, get_or_create_runner
-
-        return FastSarathiEngine(context, get_or_create_runner(context, use_cudagraphs=False, compile_layers=True))
-    if variant == "fast_qwen2_triton":
-        from fast_qwen2 import FastSarathiEngine, get_or_create_runner
-
-        return FastSarathiEngine(
-            context, get_or_create_runner(context, use_cudagraphs=False, compile_layers=False, use_triton_rope=True)
+        runner = get_or_create_runner(
+            context,
+            use_cudagraphs=False,
+            compile_layers=(variant == "fast_qwen2_compiled"),
+            use_triton_rope=(variant == "fast_qwen2_triton"),
         )
-    if variant == "two_clocks":
+        return FastSarathiEngine(context, runner)
+    if variant in ("two_clocks", "optimized", "fast_qwen2_compiled", "fast_qwen2_triton"):
         return TwoClocksEngine(context, "optimized")
     return TwoClocksEngine(context, variant)
