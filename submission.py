@@ -55,6 +55,7 @@ class _SinglePrefillCache:
         value_states: torch.Tensor,
         layer_idx: int,
         cache_kwargs: dict | None = None,
+        **kwargs,
     ) -> tuple[torch.Tensor, torch.Tensor]:
         s, e = self.start_pos, self.end_pos
         self.k_pool[layer_idx][self.slot, :, s:e, :] = key_states[0]
@@ -101,6 +102,7 @@ class _BatchedVerifyCache:
         value_states: torch.Tensor,
         layer_idx: int,
         cache_kwargs: dict | None = None,
+        **kwargs,
     ) -> tuple[torch.Tensor, torch.Tensor]:
         self.k_pool[layer_idx][self.slot_idx, :, self.pos_idx, :] = key_states.permute(0, 2, 1, 3)
         self.v_pool[layer_idx][self.slot_idx, :, self.pos_idx, :] = value_states.permute(0, 2, 1, 3)
@@ -138,7 +140,7 @@ class _PackedCache:
     def get_mask_sizes(self, query_length: int, layer_idx: int) -> tuple[int, int]:
         return self.total_kv, 0
 
-    def update(self, key_states, value_states, layer_idx: int, cache_kwargs=None):
+    def update(self, key_states, value_states, layer_idx: int, cache_kwargs=None, **kwargs):
         k_chunks = []
         v_chunks = []
         q_off = 0
