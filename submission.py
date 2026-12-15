@@ -694,7 +694,8 @@ class TwoClocksEngine:
 
 
 def make_engine(
-    context: Context, variant: Literal["optimized", "ablation", "two_clocks", "fast_qwen2_compiled"]
+    context: Context,
+    variant: Literal["optimized", "ablation", "two_clocks", "fast_qwen2_compiled", "fast_qwen2_triton"],
 ) -> Engine:
     """Use context.target, context.device, context.eos_id and context.max_active."""
     if variant == "optimized":
@@ -705,6 +706,12 @@ def make_engine(
         from fast_qwen2 import FastSarathiEngine, get_or_create_runner
 
         return FastSarathiEngine(context, get_or_create_runner(context, use_cudagraphs=False, compile_layers=True))
+    if variant == "fast_qwen2_triton":
+        from fast_qwen2 import FastSarathiEngine, get_or_create_runner
+
+        return FastSarathiEngine(
+            context, get_or_create_runner(context, use_cudagraphs=False, compile_layers=False, use_triton_rope=True)
+        )
     if variant == "two_clocks":
         return TwoClocksEngine(context, "optimized")
     return TwoClocksEngine(context, variant)

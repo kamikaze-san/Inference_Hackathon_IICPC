@@ -14,6 +14,93 @@ def _rotate_half(x: torch.Tensor) -> torch.Tensor:
     return torch.cat((-x[..., h:], x[..., :h]), dim=-1)
 
 
+_HAS_TRITON = importlib.util.find_spec("triton") is not None
+if _HAS_TRITON:
+    import triton
+    import triton.language as tl
+
+    @triton.jit
+    def _rope_kv_scatter_kernel(
+        qkv_ptr, cos_ptr, sin_ptr, pos_ptr, slot_ptr,
+        q_out_ptr, k_pool_ptr, v_pool_ptr,
+        stride_qkv_b, stride_qkv_q,
+        stride_cos_s, stride_pos_b, stride_pos_q,
+        stride_qo_b, stride_qo_h, stride_qo_q,
+        stride_kp_s, stride_kp_h, stride_kp_p,
+        B, Q,
+        Hq: tl.constexpr, Hkv: tl.constexpr, D: tl.constexpr, HALF_D: tl.constexpr,
+    ):
+        pid_bq = tl.program_id(0)
+        pid_h = tl.program_id(1)
+        b = pid_bq // Q
+        q_i = pid_bq % Q
+
+        pos = tl.load(pos_ptr + b * stride_pos_b + q_i * stride_pos_q)
+        offs = tl.arange(0, HALF_D)
+        c1 = tl.load(cos_ptr + pos * stride_cos_s + offs).to(tl.float32)
+        c2 = tl.load(cos_ptr + pos * stride_cos_s + HALF_D + offs).to(tl.float32)
+        s1 = tl.load(sin_ptr + pos * stride_cos_s + offs).to(tl.float32)
+        s2 = tl.load(sin_ptr + pos * stride_cos_s + HALF_D + offs).to(tl.float32)
+
+        qkv_base = qkv_ptr + b * stride_qkv_b + q_i * stride_qkv_q
+
+        if pid_h < Hq:
+            h = pid_h
+            x1 = tl.load(qkv_base + h * D + offs).to(tl.float32)
+            x2 = tl.load(qkv_base + h * D + HALF_D + offs).to(tl.float32)
+            o1 = x1 * c1 - x2 * s1
+            o2 = x2 * c2 + x1 * s2
+            qo_base = q_out_ptr + b * stride_qo_b + h * stride_qo_h + q_i * stride_qo_q
+            tl.store(qo_base + offs, o1.to(tl.float16))
+            tl.store(qo_base + HALF_D + offs, o2.to(tl.float16))
+        else:
+            hkv = pid_h - Hq
+            slot = tl.load(slot_ptr + b)
+            k_base = qkv_base + Hq * D + hkv * D
+            k1 = tl.load(k_base + offs).to(tl.float32)
+            k2 = tl.load(k_base + HALF_D + offs).to(tl.float32)
+            ko1 = k1 * c1 - k2 * s1
+            ko2 = k2 * c2 + k1 * s2
+            kp_base = k_pool_ptr + slot * stride_kp_s + hkv * stride_kp_h + pos * stride_kp_p
+            tl.store(kp_base + offs, ko1.to(tl.float16))
+            tl.store(kp_base + HALF_D + offs, ko2.to(tl.float16))
+
+            v_base = qkv_base + (Hq + Hkv) * D + hkv * D
+            v1 = tl.load(v_base + offs)
+            v2 = tl.load(v_base + HALF_D + offs)
+            vp_base = v_pool_ptr + slot * stride_kp_s + hkv * stride_kp_h + pos * stride_kp_p
+            tl.store(vp_base + offs, v1)
+            tl.store(vp_base + HALF_D + offs, v2)
+
+
+def triton_rope_kv_scatter(
+    qkv: torch.Tensor,
+    cos_table: torch.Tensor,
+    sin_table: torch.Tensor,
+    pos_ids: torch.Tensor,
+    slots_flat: torch.Tensor,
+    k_pool_l: torch.Tensor,
+    v_pool_l: torch.Tensor,
+    Hq: int = 12,
+    Hkv: int = 2,
+    D: int = 128,
+) -> torch.Tensor:
+    b, q, _ = qkv.shape
+    q_out = torch.empty((b, Hq, q, D), dtype=qkv.dtype, device=qkv.device)
+    grid = (b * q, Hq + Hkv)
+    _rope_kv_scatter_kernel[grid](
+        qkv, cos_table, sin_table, pos_ids, slots_flat,
+        q_out, k_pool_l, v_pool_l,
+        qkv.stride(0), qkv.stride(1),
+        cos_table.stride(0), pos_ids.stride(0), pos_ids.stride(1),
+        q_out.stride(0), q_out.stride(1), q_out.stride(2),
+        k_pool_l.stride(0), k_pool_l.stride(1), k_pool_l.stride(2),
+        b, q, Hq=Hq, Hkv=Hkv, D=D, HALF_D=D // 2,
+        num_warps=2,
+    )
+    return q_out
+
+
 class FastQwen2Runner:
     """Flat, zero-HF-overhead runner over Qwen2ForCausalLM's exact FP16 weights."""
 
@@ -24,6 +111,7 @@ class FastQwen2Runner:
         max_seq_len: int = 896,
         use_cudagraphs: bool = False,
         compile_layers: bool = False,
+        use_triton_rope: bool = False,
     ) -> None:
         cfg = target.config
         self.device = next(target.parameters()).device
@@ -42,7 +130,8 @@ class FastQwen2Runner:
         self.max_seq_len = max_seq_len
         self.neg_inf = torch.finfo(self.dtype).min
         self.use_cudagraphs = use_cudagraphs
-        self.compile_layers = bool(compile_layers and importlib.util.find_spec("triton") is not None)
+        self.compile_layers = bool(compile_layers and _HAS_TRITON)
+        self.use_triton_rope = bool(use_triton_rope and _HAS_TRITON)
 
         self.embed_w = target.model.embed_tokens.weight.detach()
         self.norm_w = target.model.norm.weight.detach()
@@ -130,16 +219,22 @@ class FastQwen2Runner:
         b, q_len, _ = x.shape
         h = F.rms_norm(x, (self.hidden_size,), in_norm, self.rms_eps)
         qkv = F.linear(h, qkv_w, qkv_b)
-        q, k, v = qkv.split([self.q_dim, self.kv_dim, self.kv_dim], dim=-1)
-        q = q.view(b, q_len, self.num_heads, self.head_dim).transpose(1, 2)
-        k = k.view(b, q_len, self.num_kv_heads, self.head_dim).transpose(1, 2)
-        v = v.view(b, q_len, self.num_kv_heads, self.head_dim).transpose(1, 2)
+        if self.use_triton_rope:
+            q = triton_rope_kv_scatter(
+                qkv, self.cos_table, self.sin_table, pos_idx, slots_flat,
+                k_pool_l, v_pool_l, Hq=self.num_heads, Hkv=self.num_kv_heads, D=self.head_dim,
+            )
+        else:
+            q, k, v = qkv.split([self.q_dim, self.kv_dim, self.kv_dim], dim=-1)
+            q = q.view(b, q_len, self.num_heads, self.head_dim).transpose(1, 2)
+            k = k.view(b, q_len, self.num_kv_heads, self.head_dim).transpose(1, 2)
+            v = v.view(b, q_len, self.num_kv_heads, self.head_dim).transpose(1, 2)
 
-        q = (q * cos) + (_rotate_half(q) * sin)
-        k = (k * cos) + (_rotate_half(k) * sin)
+            q = (q * cos) + (_rotate_half(q) * sin)
+            k = (k * cos) + (_rotate_half(k) * sin)
 
-        k_pool_l[slot_col, :, pos_idx, :] = k.permute(0, 2, 1, 3)
-        v_pool_l[slot_col, :, pos_idx, :] = v.permute(0, 2, 1, 3)
+            k_pool_l[slot_col, :, pos_idx, :] = k.permute(0, 2, 1, 3)
+            v_pool_l[slot_col, :, pos_idx, :] = v.permute(0, 2, 1, 3)
 
         if is_contig:
             k_all = k_pool_l[:b, :, :max_kv_len, :]
@@ -387,8 +482,9 @@ def get_or_create_runner(
     context: Any,
     use_cudagraphs: bool = False,
     compile_layers: bool = False,
+    use_triton_rope: bool = False,
 ) -> FastQwen2Runner:
-    key = (bool(use_cudagraphs), bool(compile_layers))
+    key = (bool(use_cudagraphs), bool(compile_layers), bool(use_triton_rope))
     cache = getattr(context, "_fast_qwen2_runners", None)
     if cache is None:
         cache = {}
@@ -403,6 +499,7 @@ def get_or_create_runner(
             max_active=context.max_active,
             use_cudagraphs=use_cudagraphs,
             compile_layers=compile_layers,
+            use_triton_rope=use_triton_rope,
         )
         cache[key] = runner
     return runner
